@@ -157,12 +157,12 @@ async function saveWaiterAlarmConfig() {
 /**
  * Renderiza la cuadrícula de mesas en salón de forma segura y robusta.
  */
+
 function renderTables() {
     const container = document.getElementById('tableGridContainer');
     if (!container) return;
     container.innerHTML = '';
 
-    // Asegurar que tables sea un arreglo válido
     if (!Array.isArray(tables)) {
         tables = [];
     }
@@ -172,38 +172,110 @@ function renderTables() {
         return;
     }
 
+    const currentRole = localStorage.getItem('restopos_current_role');
+    const currentUser = window.auth?.currentUser;
+    const currentUid = currentUser?.uid || null;
+
     tables.forEach(t => {
-        // Parsear items y receipts por si vienen como string desde Google Sheets
         let items = t.items;
+
         if (typeof items === 'string') {
-            try { items = JSON.parse(items); } catch (e) { items = []; }
+            try {
+                items = JSON.parse(items);
+            } catch (e) {
+                items = [];
+            }
         }
+
         if (!Array.isArray(items)) items = [];
 
         let receipts = t.receipts;
+
         if (typeof receipts === 'string') {
-            try { receipts = JSON.parse(receipts); } catch (e) { receipts = []; }
+            try {
+                receipts = JSON.parse(receipts);
+            } catch (e) {
+                receipts = [];
+            }
         }
+
         if (!Array.isArray(receipts)) receipts = [];
 
         const div = document.createElement('div');
-        const hasReadyItems = items.some(item => item.sentToKitchen && item.served && !item.pickedUp);
-        const hasInKitchenItems = items.some(item => item.sentToKitchen && !item.served);
+
+        const hasReadyItems = items.some(
+            item => item.sentToKitchen && item.served && !item.pickedUp
+        );
+
+        const hasInKitchenItems = items.some(
+            item => item.sentToKitchen && !item.served
+        );
 
         let classNames = `table-item ${t.status || 'libre'}`;
         let statusText = t.status || 'libre';
 
         if (hasReadyItems) {
-            classNames += ` table-item-alert`;
+            classNames += ' table-item-alert';
             statusText = '¡Listos en cocina!';
         } else if (hasInKitchenItems) {
-            classNames = `table-item ocupada`;
+            classNames = 'table-item ocupada';
             statusText = 'En cocina';
         }
 
+        // Comprobar si otro mesero tiene un bloqueo vigente.
+        const lockOwnerUid = t.lockOwnerUid || null;
+        const lockOwnerName = t.lockOwnerName || 'Otro mesero';
+
+        let lockExpiry = 0;
+
+        if (t.lockExpiresAt && typeof t.lockExpiresAt.toMillis === 'function') {
+            lockExpiry = t.lockExpiresAt.toMillis();
+        } else if (typeof t.lockExpiresAt === 'number') {
+            lockExpiry = t.lockExpiresAt;
+        } else if (t.lockExpiresAt instanceof Date) {
+            lockExpiry = t.lockExpiresAt.getTime();
+        } else if (typeof t.lockExpiresAt === 'string') {
+            lockExpiry = Date.parse(t.lockExpiresAt) || 0;
+        }
+
+        const lockIsActive =
+            lockOwnerUid &&
+            lockExpiry > Date.now();
+
+        const lockedByAnotherWaiter =
+            currentRole === 'mesero' &&
+            lockIsActive &&
+            currentUid &&
+            lockOwnerUid !== currentUid;
+
+        if (lockedByAnotherWaiter) {
+            classNames += ' table-locked';
+            statusText = `Atendida por: ${lockOwnerName}`;
+        }
+
         div.className = classNames;
-        div.innerHTML = `${t.name || 'Mesa'}<br><span style="font-size:0.65rem; text-transform:uppercase;">${statusText}</span>`;
-        div.onclick = () => openTableOrder(t.id);
+
+        div.innerHTML = `
+            ${escapeHTML(t.name || 'Mesa')}
+            <br>
+            <span style="font-size:0.65rem; text-transform:uppercase;">
+                ${escapeHTML(statusText)}
+            </span>
+        `;
+
+        if (lockedByAnotherWaiter) {
+            div.title = `Esta mesa está siendo atendida por ${lockOwnerName}`;
+            div.style.cursor = 'not-allowed';
+
+            div.onclick = () => {
+                showCustomAlert(
+                    `Esta mesa está siendo atendida por ${lockOwnerName}. Espere a que termine su atención.`
+                );
+            };
+        } else {
+            div.onclick = () => openTableOrder(t.id);
+        }
+
         container.appendChild(div);
     });
 }
@@ -279,7 +351,7 @@ function openBillSection() {
                 >
 
                 <span style="display:flex; align-items:center; flex-wrap:wrap; gap:6px;">
-                    <strong>${item.name}</strong>
+                    <strong>${escapeHTML(item.name)}</strong>
 
                     ${isBilled
                 ? '<span style="color:#dc2626; font-size:0.72rem; font-weight:bold; white-space:nowrap;">✓ FACTURADO</span>'
@@ -323,25 +395,29 @@ function calculatePartialTotal() {
  * ==========================================================
  */
 async function generateReceipt() {
+    const currentRole =
+        localStorage.getItem('restopos_current_role') || 'admin';
 
-    // Buscar la mesa que se está facturando.
-    const table = tables.find(
-        t => Number(t.id) === Number(currentTableId)
-    );
-
-    // Verificar que la mesa exista.
-    if (!table) {
-        showCustomAlert('No se encontró la mesa.');
+    if (
+        currentRole === 'mesero' &&
+        appConfig.waiterCanGenerateReceipt === false
+    ) {
+        showCustomAlert(
+            'El administrador ha deshabilitado la generación de recibos para los meseros.'
+        );
         return;
     }
 
-    // Comprobar que los arreglos de la mesa sean válidos.
-    if (!Array.isArray(table.items)) {
+    const targetTableId = currentTableId;
+    const table = tables.find(
+        t => Number(t.id) === Number(targetTableId)
+    );
+
+    if (!table || !Array.isArray(table.items)) {
         showCustomAlert('No se encontraron productos en esta mesa.');
         return;
     }
 
-    // Comprobar que exista conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             'No hay conexión a internet. No se puede generar el recibo.'
@@ -349,161 +425,151 @@ async function generateReceipt() {
         return;
     }
 
-    // Obtener los productos seleccionados para facturar.
     const selectedCheckboxes = Array.from(
         document.querySelectorAll('.bill-item-chk:checked')
     );
 
-    // Exigir que se seleccione al menos un producto.
     if (selectedCheckboxes.length === 0) {
         showCustomAlert('Seleccione al menos un ítem.');
         return;
     }
 
-    // Obtener los índices de los productos seleccionados.
-    const selectedIndexes = selectedCheckboxes.map(chk =>
-        parseInt(chk.value, 10)
+    const selectedIndexes = selectedCheckboxes.map(
+        checkbox => parseInt(checkbox.value, 10)
     );
 
-    // Validar que los productos existan y no estén facturados.
-    const validIndexes = selectedIndexes.filter(index =>
-        Number.isInteger(index) &&
-        table.items[index] &&
-        table.items[index].billed !== true
-    );
+    const selectedUids = selectedIndexes
+        .filter(index => Number.isInteger(index) && table.items[index])
+        .map(index => table.items[index].uid)
+        .filter(Boolean);
 
-    // Impedir facturar productos que ya fueron facturados.
-    if (validIndexes.length !== selectedIndexes.length) {
+    if (
+        selectedUids.length !== selectedIndexes.length ||
+        new Set(selectedUids).size !== selectedUids.length
+    ) {
         showCustomAlert(
-            'Uno o más productos ya fueron facturados. Actualice la cuenta.'
+            'No fue posible identificar todos los productos seleccionados. Actualice la cuenta.'
         );
-
         openBillSection();
         return;
     }
 
-    // Obtener el botón para evitar operaciones simultáneas.
     const generateButton = document.querySelector(
         '#bill-section button[onclick="generateReceipt()"]'
     );
 
-    // Deshabilitar el botón mientras se procesa el recibo.
     if (generateButton) {
         if (generateButton.disabled) return;
-
         generateButton.disabled = true;
         generateButton.textContent = 'Procesando recibo...';
     }
 
+    const receiptId = Math.floor(Date.now() * 1000 + Math.random() * 1000);
+    const documentId = table._docId || `mesa_${table.id}`;
+    const finishMutation = beginTableMutation(targetTableId);
+    let committedTable = null;
+
     try {
-
-        // Crear un identificador único para el recibo.
-        const receiptId = Date.now();
-
-        // Inicializar el total y las listas del recibo.
-        let partialTotal = 0;
-        const receiptItems = [];
-        const receiptItemUids = [];
-
-        // Crear una copia de los productos y marcarlos como facturados.
-        const updatedItems = table.items.map((item, index) => {
-
-            // Mantener sin cambios los productos no seleccionados.
-            if (!validIndexes.includes(index)) {
-                return item;
-            }
-
-            // Calcular el valor del producto seleccionado.
-            partialTotal += Number(item.finalPrice) || 0;
-
-            // Registrar el UID del producto en el recibo.
-            receiptItemUids.push(item.uid);
-
-            // Crear la copia facturada del producto.
-            const billedItem = {
-                ...item,
-                billed: true
-            };
-
-            // Agregar el producto al contenido del recibo.
-            receiptItems.push({ ...billedItem });
-
-            return billedItem;
-        });
-
-        // Construir el recibo conservando su estructura actual.
-        const newReceipt = {
-            id: receiptId,
-            items: receiptItems,
-            itemUids: receiptItemUids,
-            total: Math.round(partialTotal),
-            date: new Date().toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit'
-            })
-        };
-
-        // Preparar la lista actual de recibos de la mesa.
-        const currentReceipts = Array.isArray(table.receipts)
-            ? table.receipts
-            : [];
-
-        // Agregar el nuevo recibo sin modificar todavía los datos locales.
-        const updatedReceipts = [
-            ...currentReceipts,
-            newReceipt
-        ];
-
-        // Obtener el identificador real del documento de Firestore.
-        const documentId = table._docId || `mesa_${table.id}`;
-
-        // Guardar los productos facturados y el recibo en una sola actualización.
-        await window.RestoposDB.update(
-            'mesas',
+        committedTable = await window.RestoposDB.updateTable(
             documentId,
-            {
-                items: updatedItems,
-                receipts: updatedReceipts
+            cloudTable => {
+                const cloudItems = Array.isArray(cloudTable.items)
+                    ? cloudTable.items
+                    : [];
+                const cloudReceipts = Array.isArray(cloudTable.receipts)
+                    ? cloudTable.receipts
+                    : [];
+
+                const selectedUidSet = new Set(selectedUids);
+                const foundUids = new Set();
+
+                let partialTotal = 0;
+                const receiptItems = [];
+
+                const updatedItems = cloudItems.map(item => {
+                    if (!selectedUidSet.has(item.uid)) return item;
+
+                    if (item.billed) {
+                        throw new Error(
+                            'Uno o más productos ya fueron facturados. Actualice la cuenta.'
+                        );
+                    }
+
+                    foundUids.add(item.uid);
+                    partialTotal += Number(item.finalPrice) || 0;
+
+                    const billedItem = {
+                        ...item,
+                        billed: true
+                    };
+
+                    receiptItems.push({ ...billedItem });
+                    return billedItem;
+                });
+
+                if (foundUids.size !== selectedUids.length) {
+                    throw new Error(
+                        'Uno o más productos ya no están disponibles en esta mesa.'
+                    );
+                }
+
+                const newReceipt = {
+                    id: receiptId,
+                    items: receiptItems,
+                    itemUids: [...selectedUids],
+                    total: Math.round(partialTotal),
+                    date: new Date().toLocaleTimeString('es-CO', {
+                        hour: '2-digit',
+                        minute: '2-digit'
+                    })
+                };
+
+                return {
+                    items: updatedItems,
+                    receipts: [...cloudReceipts, newReceipt]
+                };
             }
         );
 
-        // Actualizar los datos locales después de confirmar el guardado.
-        table.items = updatedItems;
-        table.receipts = updatedReceipts;
+        finishMutation(committedTable);
 
-        // Actualizar la fecha de modificación local.
         appConfig.lastUpdated = Date.now();
-
-        // Guardar el estado actualizado en el almacenamiento local.
         saveData();
 
-        // Informar que el recibo fue generado correctamente.
         showCustomAlert('Recibo generado correctamente.');
-
-        // Actualizar la pantalla de facturación.
         openBillSection();
 
     } catch (error) {
+        let latestCloudTable = null;
 
-        // Registrar el error para facilitar su diagnóstico.
+        try {
+            latestCloudTable = await window.RestoposDB.getById(
+                'mesas',
+                documentId
+            );
+        } catch (syncError) {
+            console.error(
+                'RESTOPOS: No se pudo recuperar la mesa después del error:',
+                syncError
+            );
+        }
+
+        finishMutation(latestCloudTable);
+
         console.error(
             'RESTOPOS: Error generando recibo en Firebase:',
             error.code,
             error.message
         );
 
-        // Informar que no se pudo confirmar el recibo.
         showCustomAlert(
-            'No se pudo confirmar el recibo en Firebase. ' +
-            'Verifique su conexión e inténtelo nuevamente.'
+            error.message ||
+            'No se pudo confirmar el recibo en Firebase. Verifique su conexión e inténtelo nuevamente.'
         );
 
-        // Actualizar la pantalla de facturación.
         openBillSection();
 
     } finally {
-
-        // Habilitar nuevamente el botón de generación.
         if (generateButton) {
             generateButton.disabled = false;
             generateButton.textContent =
@@ -976,6 +1042,15 @@ async function confirmPayReceipt(receiptId) {
         confirmButton.disabled = true;
         confirmButton.textContent = 'Procesando...';
 
+        const finishMutation = beginTableMutation(table.id);
+        let mutationFinished = false;
+
+        const finish = record => {
+            if (mutationFinished) return;
+            mutationFinished = true;
+            finishMutation(record || null);
+        };
+
         try {
 
             // Identificar el documento de la mesa en Firestore.
@@ -1137,18 +1212,35 @@ async function confirmPayReceipt(receiptId) {
                         );
                     });
 
-                    // Actualizar la mesa en la misma transacción.
+                    // Incrementar la revisión de la mesa dentro de la misma
+                    // transacción que registra las ventas.
+                    const nextRevision =
+                        (Number(cloudTable._revision) || 0) + 1;
+                    const updatedAt = Date.now();
+
                     transaction.update(tableRef, {
                         items: updatedItems,
                         receipts: updatedReceipts,
-                        status: updatedStatus
+                        status: updatedStatus,
+                        _revision: nextRevision,
+                        updatedAt
                     });
 
                     return {
                         newSalesBatch,
                         updatedItems,
                         updatedReceipts,
-                        updatedStatus
+                        updatedStatus,
+                        nextRevision,
+                        updatedAt,
+                        committedTable: {
+                            ...cloudTable,
+                            items: updatedItems,
+                            receipts: updatedReceipts,
+                            status: updatedStatus,
+                            _revision: nextRevision,
+                            updatedAt
+                        }
                     };
                 }
             );
@@ -1158,6 +1250,8 @@ async function confirmPayReceipt(receiptId) {
             table.items = result.updatedItems;
             table.receipts = result.updatedReceipts;
             table.status = result.updatedStatus;
+
+            finish(result.committedTable);
 
             salesHistory.push(...result.newSalesBatch);
 
@@ -1189,6 +1283,25 @@ async function confirmPayReceipt(receiptId) {
             }
 
         } catch (error) {
+
+            let latestCloudTable = null;
+
+            try {
+                const documentId =
+                    table._docId || `mesa_${table.id}`;
+
+                latestCloudTable = await window.RestoposDB.getById(
+                    'mesas',
+                    documentId
+                );
+            } catch (syncError) {
+                console.error(
+                    'RESTOPOS: No se pudo recuperar la mesa después del error:',
+                    syncError
+                );
+            }
+
+            finish(latestCloudTable);
 
             console.error(
                 'RESTOPOS: Error registrando pago en Firebase:',
@@ -1223,16 +1336,13 @@ async function confirmPayReceipt(receiptId) {
  * ==========================================================
  */
 async function cancelReceipt(receiptId) {
-
-    // Buscar la mesa que tiene abierta el usuario.
+    const targetTableId = currentTableId;
     const table = tables.find(
-        t => Number(t.id) === Number(currentTableId)
+        t => Number(t.id) === Number(targetTableId)
     );
 
-    // Verificar que la mesa y sus recibos existan.
     if (!table || !Array.isArray(table.receipts)) return;
 
-    // Comprobar que exista conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             'No hay conexión a internet. No se puede anular el recibo.'
@@ -1240,26 +1350,20 @@ async function cancelReceipt(receiptId) {
         return;
     }
 
-    // Buscar el recibo que se desea anular.
-    const receiptIndex = table.receipts.findIndex(
+    const receiptExists = table.receipts.some(
         receipt => Number(receipt.id) === Number(receiptId)
     );
 
-    // Detener la operación si el recibo no existe.
-    if (receiptIndex === -1) {
+    if (!receiptExists) {
         showCustomAlert('No se encontró el recibo.');
         return;
     }
 
-    // Crear la ventana personalizada de confirmación.
     let modal = document.getElementById('cancelReceiptModal');
 
     if (!modal) {
-
-        // Crear el contenedor del popup.
         modal = document.createElement('div');
         modal.id = 'cancelReceiptModal';
-
         modal.style.cssText = `
             position:fixed;
             inset:0;
@@ -1271,7 +1375,6 @@ async function cancelReceipt(receiptId) {
             padding:1rem;
         `;
 
-        // Construir el contenido y los botones.
         modal.innerHTML = `
             <div style="
                 background:#fff;
@@ -1283,30 +1386,16 @@ async function cancelReceipt(receiptId) {
                 text-align:center;
             ">
                 <h3 style="margin-top:0;">Anular recibo</h3>
-
                 <p style="font-size:0.9rem;">
                     ¿Desea anular este recibo?
-                    Los productos volverán a estar disponibles
-                    para facturar.
+                    Los productos volverán a estar disponibles para facturar.
                 </p>
-
-                <div style="
-                    display:flex;
-                    gap:0.6rem;
-                    margin-top:1.2rem;
-                ">
-                    <button id="cancelReceiptNo"
-                        class="btn"
-                        style="
-                            flex:1;
-                            background:#e2e8f0;
-                            color:#1e293b;
-                        ">
+                <div style="display:flex;gap:0.6rem;margin-top:1.2rem;">
+                    <button id="cancelReceiptNo" class="btn"
+                        style="flex:1;background:#e2e8f0;color:#1e293b;">
                         Cancelar
                     </button>
-
-                    <button id="cancelReceiptYes"
-                        class="btn btn-danger"
+                    <button id="cancelReceiptYes" class="btn btn-danger"
                         style="flex:1;">
                         Sí, anular
                     </button>
@@ -1314,127 +1403,127 @@ async function cancelReceipt(receiptId) {
             </div>
         `;
 
-        // Incorporar el popup al documento.
         document.body.appendChild(modal);
     }
 
-    // Obtener las referencias de los botones.
     const cancelButton = document.getElementById('cancelReceiptNo');
     const confirmButton = document.getElementById('cancelReceiptYes');
 
-    // Mostrar el popup.
     modal.style.display = 'flex';
 
-    // Configurar la cancelación de la operación.
     cancelButton.onclick = () => {
         modal.style.display = 'none';
     };
 
-    // Configurar la confirmación de anulación.
     confirmButton.onclick = async () => {
-
-        // Evitar múltiples operaciones simultáneas.
         if (confirmButton.disabled) return;
 
         confirmButton.disabled = true;
         confirmButton.textContent = 'Procesando...';
 
+        const documentId = table._docId || `mesa_${table.id}`;
+        const finishMutation = beginTableMutation(targetTableId);
+        let committedTable = null;
+
         try {
+            committedTable = await window.RestoposDB.updateTable(
+                documentId,
+                cloudTable => {
+                    const cloudReceipts = Array.isArray(cloudTable.receipts)
+                        ? cloudTable.receipts
+                        : [];
+                    const cloudItems = Array.isArray(cloudTable.items)
+                        ? cloudTable.items
+                        : [];
 
-            // Obtener nuevamente el recibo seleccionado.
-            const currentReceiptIndex = table.receipts.findIndex(
-                receipt => Number(receipt.id) === Number(receiptId)
-            );
+                    const receiptIndex = cloudReceipts.findIndex(
+                        receipt => Number(receipt.id) === Number(receiptId)
+                    );
 
-            // Verificar que el recibo siga existiendo.
-            if (currentReceiptIndex === -1) {
-                throw new Error('El recibo ya no está disponible.');
-            }
+                    if (receiptIndex === -1) {
+                        throw new Error(
+                            'El recibo ya fue cobrado, anulado o no existe.'
+                        );
+                    }
 
-            const receipt = table.receipts[currentReceiptIndex];
+                    const receipt = cloudReceipts[receiptIndex];
 
-            // Obtener los UID de los productos asociados al recibo.
-            const itemUids = receipt.itemUids?.length
-                ? receipt.itemUids
-                : (receipt.items || [])
-                    .map(item => item.uid)
-                    .filter(Boolean);
+                    const itemUids = receipt.itemUids?.length
+                        ? receipt.itemUids
+                        : (receipt.items || [])
+                            .map(item => item.uid)
+                            .filter(Boolean);
 
-            // Preparar los productos con su estado de facturación restaurado.
-            const updatedItems = table.items.map(item => {
+                    if (itemUids.length === 0) {
+                        throw new Error(
+                            'No se encontraron productos asociados al recibo.'
+                        );
+                    }
 
-                // Restaurar únicamente los productos de este recibo.
-                if (itemUids.includes(item.uid)) {
+                    const itemUidSet = new Set(itemUids);
+
+                    const updatedItems = cloudItems.map(item =>
+                        itemUidSet.has(item.uid)
+                            ? { ...item, billed: false }
+                            : item
+                    );
+
+                    const updatedReceipts = cloudReceipts.filter(
+                        currentReceipt =>
+                            Number(currentReceipt.id) !== Number(receiptId)
+                    );
+
                     return {
-                        ...item,
-                        billed: false
+                        items: updatedItems,
+                        receipts: updatedReceipts
                     };
                 }
-
-                // Conservar los demás productos sin cambios.
-                return item;
-            });
-
-            // Preparar la lista de recibos sin el recibo anulado.
-            const updatedReceipts = table.receipts.filter(
-                (currentReceipt, index) =>
-                    index !== currentReceiptIndex
             );
 
-            // Obtener el identificador real del documento de Firestore.
-            const documentId = table._docId || `mesa_${table.id}`;
+            finishMutation(committedTable);
 
-            // Guardar la anulación y restaurar los productos en una sola operación.
-            await window.RestoposDB.update(
-                'mesas',
-                documentId,
-                {
-                    items: updatedItems,
-                    receipts: updatedReceipts
-                }
-            );
-
-            // Actualizar los datos locales después de confirmar el guardado.
-            table.items = updatedItems;
-            table.receipts = updatedReceipts;
-
-            // Actualizar la fecha de modificación local.
             appConfig.lastUpdated = Date.now();
-
-            // Guardar los cambios en el almacenamiento local.
             saveData();
 
-            // Cerrar el popup de confirmación.
             modal.style.display = 'none';
 
-            // Informar que el recibo fue anulado correctamente.
             showCustomAlert(
                 'Recibo anulado correctamente. Los productos están disponibles nuevamente.'
             );
 
-            // Actualizar la pantalla de facturación.
             openBillSection();
 
         } catch (error) {
+            let latestCloudTable = null;
 
-            // Registrar el error para facilitar su diagnóstico.
+            try {
+                latestCloudTable = await window.RestoposDB.getById(
+                    'mesas',
+                    documentId
+                );
+            } catch (syncError) {
+                console.error(
+                    'RESTOPOS: No se pudo recuperar la mesa después del error:',
+                    syncError
+                );
+            }
+
+            finishMutation(latestCloudTable);
+
             console.error(
                 'RESTOPOS: Error anulando recibo en Firebase:',
                 error.code,
                 error.message
             );
 
-            // Cerrar el popup.
             modal.style.display = 'none';
 
-            // Informar que no se pudo completar la operación.
             showCustomAlert(
+                error.message ||
                 'No se pudo anular el recibo. Verifique la conexión e inténtelo nuevamente.'
             );
 
         } finally {
-
-            // Restaurar el botón para futuras operaciones.
             confirmButton.disabled = false;
             confirmButton.textContent = 'Sí, anular';
         }
@@ -1460,7 +1549,7 @@ function renderRecipeCheckboxes() {
     container.innerHTML = '';
     addons.forEach(ad => {
         const div = document.createElement('div');
-        div.innerHTML = `<span>${ad.name}</span> <input type="checkbox" class="recipe-comp-chk" value="${ad.id}">`;
+        div.innerHTML = `<span>${escapeHTML(ad.name)}</span> <input type="checkbox" class="recipe-comp-chk" value="${Number(ad.id) || 0}">`;
         container.appendChild(div);
     });
 }
@@ -1510,7 +1599,7 @@ function renderProducts() {
         item.innerHTML = `
             <div style="flex: 1; padding-right: 0.5rem; overflow: hidden;">
                 <div style="display: flex; align-items: center; flex-wrap: wrap;">
-                    <strong style="color: var(--text); font-size: 0.9rem;">${p.name}</strong>
+                    <strong style="color: var(--text); font-size: 0.9rem;">${escapeHTML(p.name)}</strong>
                     ${activeBadge}
                 </div>
                 <div style="display: flex; gap: 0.5rem; align-items: center; margin-top: 2px;">
@@ -1771,7 +1860,7 @@ function renderDrinks() {
     drinks.forEach(d => {
         const item = document.createElement('div');
         item.className = 'product-row';
-        item.innerHTML = `<span>${d.name} - $${d.price}</span>`;
+        item.innerHTML = `<span>${escapeHTML(d.name)} - $${Number(d.price) || 0}</span>`;
         list.appendChild(item);
     });
 }
@@ -1783,7 +1872,7 @@ function renderAddons() {
     addons.forEach(a => {
         const item = document.createElement('div');
         item.className = 'product-row';
-        item.innerHTML = `<span>${a.name} - $${a.price}</span>`;
+        item.innerHTML = `<span>${escapeHTML(a.name)} - $${Number(a.price) || 0}</span>`;
         list.appendChild(item);
     });
 }
@@ -2002,7 +2091,7 @@ async function fetchAndRenderSalesData() {
     sortedProducts.forEach(([prod, count]) => {
         topProductsHtml += `
             <div style="display:flex;justify-content:space-between;padding:0.5rem 0;border-bottom:1px dashed var(--border);font-size:0.85rem;">
-                <span>${prod}</span>
+                <span>${escapeHTML(prod)}</span>
                 <strong>${count} vendidos</strong>
             </div>
         `;

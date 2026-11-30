@@ -43,8 +43,17 @@ let kitchenFirestoreUnsubscribe = null;
 // Listener independiente para la configuración de cocina.
 let kitchenConfigUnsubscribe = null;
 let tablesRefreshInterval = null;
+let navigationRequestId = 0;
 
 let lastKitchenAlarmTime = 0;
 let lastWaiterAlarmTime = 0;
 // Temporizadores para guardar observaciones de platos en Firebase.
 let observationSaveTimers = {};
+// Promesas de guardado de observaciones pendientes.
+let observationSavePromises = {};
+// Cola de escrituras de observaciones por producto.
+let observationSaveWriteQueues = {};
+// Liberadores de protección por mesa para observaciones pendientes.
+let observationSaveReleases = {};
+// Bloqueo de envío por mesa mientras se despacha una comanda.
+let kitchenSendingTables = {};

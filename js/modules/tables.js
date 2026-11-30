@@ -18,8 +18,8 @@ function renderTablesAdmin() {
         item.className = 'product-row';
         item.innerHTML = `
             <div class="product-info">
-                <span><strong>${t.name}</strong></span>
-                <span style="font-size:0.75rem; color: var(--text-secondary); display:block; text-transform:uppercase;">Estado: ${t.status}</span>
+                <span><strong>${escapeHTML(t.name)}</strong></span>
+                <span style="font-size:0.75rem; color: var(--text-secondary); display:block; text-transform:uppercase;">Estado: ${escapeHTML(t.status)}</span>
             </div>
             <div class="product-actions">
                 <button onclick="editTable(${t.id})" class="action-btn" title="Editar">✏️</button>
@@ -39,8 +39,6 @@ function renderTablesAdmin() {
  * ==========================================================
  */
 async function saveNewTable() {
-
-    // Comprobar que el dispositivo tenga conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             '❌ Acción bloqueada: Debe estar conectado a internet para crear o modificar mesas.'
@@ -48,7 +46,6 @@ async function saveNewTable() {
         return;
     }
 
-    // Obtener y validar el nombre ingresado.
     const nameInput = document.getElementById('newTableName');
     const name = nameInput.value.trim();
 
@@ -57,14 +54,11 @@ async function saveNewTable() {
         return;
     }
 
-    // Determinar si se está editando una mesa existente.
     const wasEditing = editingTableId !== null;
+    let finishMutation = null;
 
     try {
-
         if (wasEditing) {
-
-            // Buscar la mesa que se desea modificar.
             const table = tables.find(
                 t => Number(t.id) === Number(editingTableId)
             );
@@ -74,67 +68,73 @@ async function saveNewTable() {
                 return;
             }
 
-            // Obtener el identificador del documento en Firestore.
+            const targetTableId = table.id;
             const documentId = table._docId || `mesa_${table.id}`;
 
-            // Actualizar únicamente el nombre de la mesa en Firebase.
-            await window.RestoposDB.update(
-                'mesas',
+            finishMutation = beginTableMutation(targetTableId);
+
+            const committedTable = await window.RestoposDB.updateTable(
                 documentId,
-                {
-                    name: name
-                }
+                () => ({ name })
             );
 
-            // Actualizar el nombre en los datos locales.
-            table.name = name;
+            finishMutation(committedTable);
+            finishMutation = null;
 
-            // Finalizar el modo de edición.
             cancelEditTable();
 
         } else {
-
-            // Calcular el siguiente identificador numérico disponible.
-            const newId = tables.length > 0
-                ? Math.max(...tables.map(t => Number(t.id) || 0)) + 1
+            const numericIds = tables.map(table => Number(table.id) || 0);
+            const newId = numericIds.length > 0
+                ? Math.max(...numericIds) + 1
                 : 1;
 
-            // Construir el registro inicial de la nueva mesa.
+            const documentId = `mesa_${newId}`;
+            const now = Date.now();
+
             const newTable = {
                 id: newId,
-                name: name,
+                name,
                 status: 'libre',
                 items: [],
-                receipts: []
+                receipts: [],
+                _revision: 1,
+                updatedAt: now
             };
 
-            // Crear el documento de la mesa en Firestore.
-            await window.RestoposDB.set(
-                'mesas',
-                `mesa_${newId}`,
-                newTable
+            finishMutation = beginTableMutation(newId);
+
+            const documentRef = window.db
+                .collection('mesas')
+                .doc(documentId);
+
+            await window.RestoposDB.runTransaction(
+                async transaction => {
+                    const snapshot = await transaction.get(documentRef);
+
+                    if (snapshot.exists) {
+                        throw new Error(
+                            'El identificador de mesa ya existe. Actualice la lista e inténtelo nuevamente.'
+                        );
+                    }
+
+                    transaction.set(documentRef, newTable);
+                }
             );
 
-            // Incorporar la mesa a la lista local.
-            tables.push({
+            finishMutation({
                 ...newTable,
-                _docId: `mesa_${newId}`
+                _docId: documentId
             });
+            finishMutation = null;
         }
 
-        // Actualizar la fecha de modificación local.
         appConfig.lastUpdated = Date.now();
-
-        // Guardar el estado local de la aplicación.
         saveData();
 
-        // Limpiar el campo del formulario.
         nameInput.value = '';
-
-        // Actualizar la lista visual de administración de mesas.
         renderTablesAdmin();
 
-        // Confirmar la operación realizada.
         showCustomAlert(
             wasEditing
                 ? 'Mesa actualizada correctamente en Firebase.'
@@ -142,16 +142,16 @@ async function saveNewTable() {
         );
 
     } catch (error) {
+        if (finishMutation) finishMutation();
 
-        // Registrar los detalles del error para diagnóstico.
         console.error(
             'RESTOPOS: Error guardando mesa en Firebase:',
             error.code,
             error.message
         );
 
-        // Informar que Firebase no pudo completar la operación.
         showCustomAlert(
+            error.message ||
             'No se pudo guardar la mesa en Firebase. Verifique su conexión e inténtelo nuevamente.'
         );
     }
@@ -193,8 +193,6 @@ function cancelEditTable() {
  * ==========================================================
  */
 async function deleteTable(id) {
-
-    // Comprobar que exista conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             '❌ Acción bloqueada: Debe estar conectado a internet para eliminar mesas.'
@@ -202,88 +200,97 @@ async function deleteTable(id) {
         return;
     }
 
-    // Buscar la mesa que se desea eliminar.
     const table = tables.find(
         t => Number(t.id) === Number(id)
     );
 
-    // Detener la operación si la mesa no existe.
     if (!table) return;
 
-    // Verificar que la mesa no tenga comandas pendientes.
-    const hasItems = Array.isArray(table.items)
-        && table.items.length > 0;
+    const hasItems = Array.isArray(table.items) && table.items.length > 0;
+    const hasReceipts =
+        Array.isArray(table.receipts) && table.receipts.length > 0;
 
-    // Verificar que la mesa no tenga cuentas o recibos asociados.
-    const hasReceipts = Array.isArray(table.receipts)
-        && table.receipts.length > 0;
-
-    // Impedir la eliminación de mesas ocupadas o con información asociada.
-    if (
-        table.status === 'ocupada' ||
-        hasItems ||
-        hasReceipts
-    ) {
+    if (table.status === 'ocupada' || hasItems || hasReceipts) {
         showCustomAlert(
             'No se puede eliminar esta mesa porque tiene comandas, cuentas o recibos asociados.'
         );
         return;
     }
 
-    // Solicitar confirmación mediante el popup personalizado.
     const confirmed = await showCustomConfirm(
         `¿Desea eliminar definitivamente ${table.name}?`
     );
 
-    // Cancelar si el usuario no confirma.
     if (!confirmed) return;
 
+    const documentId = table._docId || `mesa_${table.id}`;
+    const finishMutation = beginTableMutation(id);
+
     try {
+        // Revalidar el estado dentro de una transacción para evitar
+        // eliminar una mesa que otra sesión acaba de ocupar.
+        await window.RestoposDB.runTransaction(
+            async transaction => {
+                const documentRef = window.db
+                    .collection('mesas')
+                    .doc(String(documentId));
 
-        // Obtener el identificador real del documento en Firestore.
-        const documentId = table._docId || `mesa_${table.id}`;
+                const snapshot = await transaction.get(documentRef);
 
-        // Eliminar definitivamente el documento de Firebase.
-        await window.RestoposDB.remove(
-            'mesas',
-            documentId
+                if (!snapshot.exists) {
+                    throw new Error('La mesa ya no existe en Firebase.');
+                }
+
+                const cloudTable = snapshot.data();
+                const cloudItems = Array.isArray(cloudTable.items)
+                    ? cloudTable.items
+                    : [];
+                const cloudReceipts = Array.isArray(cloudTable.receipts)
+                    ? cloudTable.receipts
+                    : [];
+
+                if (
+                    cloudTable.status === 'ocupada' ||
+                    cloudItems.length > 0 ||
+                    cloudReceipts.length > 0
+                ) {
+                    throw new Error(
+                        'La mesa recibió comandas o recibos y ya no se puede eliminar.'
+                    );
+                }
+
+                transaction.delete(documentRef);
+            }
         );
 
-        // Retirar la mesa de la lista local.
+        finishMutation();
         tables = tables.filter(
-            t => Number(t.id) !== Number(id)
+            currentTable => Number(currentTable.id) !== Number(id)
         );
 
-        // Cancelar la edición si corresponde a la mesa eliminada.
         if (Number(editingTableId) === Number(id)) {
             cancelEditTable();
         }
 
-        // Actualizar la fecha de modificación.
         appConfig.lastUpdated = Date.now();
-
-        // Guardar los cambios en el almacenamiento local.
         saveData();
-
-        // Actualizar la lista visual de administración.
         renderTablesAdmin();
 
-        // Informar que la eliminación fue exitosa.
         showCustomAlert(
             'Mesa eliminada definitivamente de Firebase.'
         );
 
     } catch (error) {
+        finishMutation();
 
-        // Registrar el error para facilitar su diagnóstico.
         console.error(
             'RESTOPOS: Error eliminando mesa de Firebase:',
             error.code,
             error.message
         );
 
-        // Informar que no se pudo completar la eliminación.
         showCustomAlert(
+            error.message ||
             'No se pudo eliminar la mesa. Verifique su conexión e inténtelo nuevamente.'
         );
     }

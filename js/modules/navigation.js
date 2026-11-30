@@ -114,12 +114,19 @@ function renderDashboardMenu(role) {
 async function showSection(sectionId) {
     const role = localStorage.getItem('restopos_current_role') || 'admin';
 
+    // ==========================================================
+    // VALIDACIÓN DE PERMISOS
+    // ==========================================================
+
     if (sectionId === 'dashboard-analytics-section' && role !== 'admin') {
         showCustomAlert('❌ Acceso denegado: El módulo de Dashboard es exclusivo para el rol de Administrador.');
         return;
     }
 
-    if (role === 'mesero' && !['tables-section', 'order-section', 'bill-section'].includes(sectionId)) {
+    if (
+        role === 'mesero' &&
+        !['tables-section', 'order-section', 'bill-section'].includes(sectionId)
+    ) {
         showCustomAlert('Acceso no autorizado para el rol de mesero.');
         return;
     }
@@ -127,6 +134,66 @@ async function showSection(sectionId) {
     if (role === 'cocinero' && sectionId !== 'kitchen-section') {
         showCustomAlert('Acceso no autorizado para el rol de cocinero.');
         return;
+    }
+
+    // ==========================================================
+    // CONTROL DE NAVEGACIÓN ASÍNCRONA
+    // ==========================================================
+
+    // Identificar esta solicitud antes de ejecutar operaciones
+    // que puedan tardar, como liberar el bloqueo en Firebase.
+
+    const requestId = ++navigationRequestId;
+
+    // ==========================================================
+    // LIBERAR BLOQUEO AL REGRESAR A LA LISTA DE MESAS
+    // ==========================================================
+
+    // El mesero conserva el bloqueo mientras trabaja en pedidos
+    // o facturación. Se libera al regresar a la lista de mesas.
+
+    if (
+        role === 'mesero' &&
+        sectionId === 'tables-section' &&
+        window.RestoposTableLock &&
+        window.RestoposTableLock.hasActiveLock()
+    ) {
+        const released = await window.RestoposTableLock.release();
+
+        // Comprobar que esta navegación siga siendo la más reciente.
+        if (requestId !== navigationRequestId) return;
+
+        if (!released) {
+            showCustomAlert(
+                'No se pudo liberar la mesa en Firebase. Verifique su conexión e inténtelo nuevamente.'
+            );
+
+            return;
+        }
+
+        currentTableId = null;
+    }
+
+    // ==========================================================
+    // CARGA DE DATOS
+    // ==========================================================
+
+    // CORRECCIÓN: No descargar datos pesados en el menú principal,
+    // mesas, dashboard analítico, catálogo ni pedidos/comandas.
+
+    if (![
+        'dashboard-view',
+        'tables-section',
+        'dashboard-analytics-section',
+        'catalog-section',
+        'tables-admin-section',
+        'order-section',
+        'kitchen-section'
+    ].includes(sectionId)) {
+
+        await loadDataFromCloud();
+
+        if (requestId !== navigationRequestId) return;
     }
 
     // CORRECCIÓN: No descargar datos pesados en el menú principal, mesas, dashboard analítico, catálogo ni pedidos, comandas tampoco
@@ -139,6 +206,8 @@ async function showSection(sectionId) {
         'order-section',
         'kitchen-section'].includes(sectionId)) {
         await loadDataFromCloud();
+
+        if (requestId !== navigationRequestId) return;
     }
 
     const sections = [
@@ -207,10 +276,10 @@ async function showSection(sectionId) {
             console.log('RESTOPOS: Consultando mesas en Firebase...');
 
             const cloudTables = await window.RestoposDB.getAll('mesas');
+            if (requestId !== navigationRequestId) return;
 
             if (Array.isArray(cloudTables)) {
-                tables = cloudTables;
-                saveData();
+                applyCloudTablesSnapshot(cloudTables);
 
                 console.log(
                     'RESTOPOS: Mesas cargadas desde Firebase:',
@@ -259,11 +328,8 @@ async function showSection(sectionId) {
 
                 if (Array.isArray(cloudTables)) {
 
-                    // Actualizar las mesas con los datos de Firebase.
-                    tables = cloudTables;
-
-                    // Guardar los datos locales.
-                    saveData();
+                    // Incorporar la versión recibida sin perder operaciones pendientes.
+                    applyCloudTablesSnapshot(cloudTables);
 
                     // Actualizar visualmente las mesas.
                     renderTables();
@@ -297,10 +363,10 @@ async function showSection(sectionId) {
             console.log('RESTOPOS: Cargando administración de mesas desde Firebase...');
 
             const cloudTables = await window.RestoposDB.getAll('mesas');
+            if (requestId !== navigationRequestId) return;
 
             if (Array.isArray(cloudTables)) {
-                tables = cloudTables;
-                saveData();
+                applyCloudTablesSnapshot(cloudTables);
 
                 console.log(
                     'RESTOPOS: Mesas disponibles para administración:',
@@ -334,14 +400,13 @@ async function showSection(sectionId) {
             console.log('RESTOPOS: Cargando comandas de cocina desde Firebase...');
 
             const cloudTables = await window.RestoposDB.getAll('mesas');
+            if (requestId !== navigationRequestId) return;
 
             if (!Array.isArray(cloudTables)) {
                 throw new Error('Firebase no devolvió una lista válida de mesas.');
             }
 
-            tables = cloudTables;
-
-            saveData();
+            applyCloudTablesSnapshot(cloudTables);
 
             console.log(
                 'RESTOPOS: Comandas cargadas desde Firebase:',
@@ -390,9 +455,7 @@ async function showSection(sectionId) {
                 }
 
                 if (Array.isArray(cloudTables)) {
-                    tables = cloudTables;
-
-                    saveData();
+                    applyCloudTablesSnapshot(cloudTables);
 
                     renderKitchenOrders();
 
@@ -412,10 +475,6 @@ async function showSection(sectionId) {
                 );
             }
         );
-
-        // Escuchar cambios de configuración de cocina en tiempo real.
-        console.log('RESTOPOS: Activando escucha de configuración de cocina...');
-
 
         // Escuchar cambios de configuración de cocina en tiempo real.
         console.log('RESTOPOS: Activando escucha de configuración de cocina...');
@@ -496,6 +555,7 @@ async function showSection(sectionId) {
             console.log('RESTOPOS: Cargando usuarios desde Firebase...');
 
             const cloudUsers = await window.RestoposDB.getAll('usuarios');
+            if (requestId !== navigationRequestId) return;
 
             if (Array.isArray(cloudUsers)) {
                 users = cloudUsers;
@@ -531,6 +591,7 @@ async function showSection(sectionId) {
             console.log('RESTOPOS: Cargando catálogo desde Firebase...');
 
             const cloudProducts = await window.RestoposDB.getAll('productos');
+            if (requestId !== navigationRequestId) return;
 
             if (Array.isArray(cloudProducts)) {
                 products = cloudProducts;

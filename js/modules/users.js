@@ -35,14 +35,14 @@ function renderUsersAdmin() {
 
         item.innerHTML = `
             <div class="product-info">
-                <span><strong>${user.nombre || 'Sin nombre'}</strong></span>
+                <span><strong>${escapeHTML(user.nombre || 'Sin nombre')}</strong></span>
 
                 <span style="font-size:0.75rem;color:var(--text-secondary);display:block;">
-                    ${user.email || 'Sin correo'}
+                    ${escapeHTML(user.email || 'Sin correo')}
                 </span>
 
                 <span style="font-size:0.75rem;color:var(--text-secondary);display:block;text-transform:uppercase;">
-                    Rol: ${role}
+                    Rol: ${escapeHTML(role)}
                 </span>
 
                 <span style="font-size:0.75rem;display:block;color:${user.activo === true ? '#16a34a' : '#dc2626'};">
@@ -269,7 +269,7 @@ async function saveUser() {
                 nombre: name,
                 email: email,
                 rol: role,
-                activo: true,
+                activo: isActive,
                 createdAt: Date.now()
             };
 

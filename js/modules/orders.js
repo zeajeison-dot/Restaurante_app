@@ -30,7 +30,7 @@ async function openTableOrder(id) {
 
         // Actualizar las mesas locales si Firebase devuelve un arreglo.
         if (Array.isArray(cloudTables)) {
-            tables = cloudTables;
+            applyCloudTablesSnapshot(cloudTables);
         }
 
         // Actualizar los productos locales si Firebase devuelve un arreglo.
@@ -72,6 +72,10 @@ async function openTableOrder(id) {
         );
     }
 
+    // Evitar que una consulta anterior abra una mesa distinta
+    // si el usuario seleccionó otra mientras esperaba Firebase.
+    if (String(currentTableId) !== String(id)) return;
+
     // Buscar la mesa seleccionada después de consultar Firebase.
     let table = tables.find(
         t => String(t.id) === String(id)
@@ -80,6 +84,37 @@ async function openTableOrder(id) {
     // Detener la operación si la mesa no existe.
     if (!table) {
         showCustomAlert('No se encontró la mesa seleccionada.');
+        return;
+    }
+
+    // Adquirir el bloqueo exclusivo de la mesa para el mesero.
+    try {
+
+        const lockResult = await window.RestoposTableLock.acquire(table);
+
+        // Incorporar a la mesa local los datos confirmados por Firebase.
+        if (lockResult.table) {
+            table.lockOwnerUid = lockResult.table.lockOwnerUid;
+            table.lockOwnerName = lockResult.table.lockOwnerName;
+            table.lockExpiresAt = lockResult.table.lockExpiresAt;
+        }
+
+    } catch (error) {
+
+        // Cancelar la apertura si otro mesero tiene la mesa.
+        currentTableId = null;
+
+        console.error(
+            'RESTOPOS: No se pudo adquirir el bloqueo de la mesa:',
+            error.code,
+            error.message
+        );
+
+        showCustomAlert(
+            error.message ||
+            'No se pudo abrir la mesa. Verifique la conexión e inténtelo nuevamente.'
+        );
+
         return;
     }
 
@@ -111,6 +146,8 @@ async function openTableOrder(id) {
 
     // Abrir la sección de pedidos.
     await showSection('order-section');
+
+    if (String(currentTableId) !== String(id)) return;
 
     // Volver a buscar la mesa por si showSection actualizó los datos.
     table = tables.find(
@@ -151,16 +188,13 @@ async function openTableOrder(id) {
  * ==========================================================
  */
 async function markTablePickedUp() {
-
-    // Buscar la mesa que tiene abierta el usuario.
+    const targetTableId = currentTableId;
     const table = tables.find(
-        t => Number(t.id) === Number(currentTableId)
+        t => Number(t.id) === Number(targetTableId)
     );
 
-    // Detener la operación si la mesa no existe.
     if (!table) return;
 
-    // Verificar que exista conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             'No hay conexión a internet. No se pudo marcar el pedido como recogido.'
@@ -168,75 +202,53 @@ async function markTablePickedUp() {
         return;
     }
 
-    // Comprobar que la mesa tenga una lista válida de platos.
-    if (!Array.isArray(table.items)) {
-        showCustomAlert('No se encontraron platos en esta mesa.');
-        return;
-    }
+    const documentId = table._docId || `mesa_${table.id}`;
+    const finishMutation = beginTableMutation(targetTableId);
+    let committedTable = null;
 
     try {
-
-        // Crear una copia de los platos y marcar como recogidos
-        // únicamente los que ya fueron enviados y servidos.
-        const updatedItems = table.items.map(item => {
-
-            if (item.sentToKitchen && item.served) {
-                return {
-                    ...item,
-                    pickedUp: true
-                };
-            }
-
-            // Mantener sin cambios los demás platos.
-            return item;
-        });
-
-        // Obtener el identificador real del documento de Firestore.
-        const documentId = table._docId || `mesa_${table.id}`;
-
-        // Guardar los cambios directamente en Firebase.
-        await window.RestoposDB.update(
-            'mesas',
+        committedTable = await window.RestoposDB.updateTable(
             documentId,
-            {
-                items: updatedItems
+            cloudTable => {
+                const cloudItems = Array.isArray(cloudTable.items)
+                    ? cloudTable.items
+                    : [];
+
+                let changed = false;
+
+                const updatedItems = cloudItems.map(item => {
+                    if (item.sentToKitchen && item.served && !item.pickedUp) {
+                        changed = true;
+                        return { ...item, pickedUp: true };
+                    }
+
+                    return item;
+                });
+
+                return changed ? { items: updatedItems } : null;
             }
         );
 
-        // Actualizar los datos locales después de confirmar el guardado.
-        table.items = updatedItems;
+        finishMutation(committedTable);
 
-        // Actualizar la fecha de modificación local.
         appConfig.lastUpdated = Date.now();
-
-        // Guardar el estado actualizado en el almacenamiento local.
         saveData();
 
-        // Ocultar el aviso de platos listos para recoger.
-        const readyBanner = document.getElementById(
-            'readyForPickupBanner'
-        );
+        const readyBanner = document.getElementById('readyForPickupBanner');
+        if (readyBanner) readyBanner.style.display = 'none';
 
-        if (readyBanner) {
-            readyBanner.style.display = 'none';
-        }
-
-        // Actualizar visualmente los platos de la comanda.
         renderPlusOrderItems();
-
-        // Informar que el pedido fue marcado como recogido.
         showCustomAlert('Pedido marcado como recogido correctamente.');
 
     } catch (error) {
+        finishMutation();
 
-        // Registrar el error para facilitar su diagnóstico.
         console.error(
             'RESTOPOS: Error marcando pedido como recogido en Firebase:',
             error.code,
             error.message
         );
 
-        // Informar que no se pudo completar la operación.
         showCustomAlert(
             'No se pudo marcar el pedido como recogido. Verifique su conexión e inténtelo nuevamente.'
         );
@@ -388,7 +400,7 @@ function filterPlusCategory(category, event) {
                 -webkit-box-orient: vertical;
                 line-height: 1.1;
                 width: 100%;
-            ">${item.name}</span>
+            ">${escapeHTML(item.name)}</span>
 
             <span style="
                 font-size: 0.7rem;
@@ -417,16 +429,13 @@ function filterPlusCategory(category, event) {
  * ==========================================================
  */
 async function addProductDirectlyToOrder(itemIdentifier) {
-
-    // Buscar la mesa que tiene abierta el usuario.
+    const targetTableId = currentTableId;
     const table = tables.find(
-        t => Number(t.id) === Number(currentTableId)
+        t => Number(t.id) === Number(targetTableId)
     );
 
-    // Detener la operación si la mesa no existe.
     if (!table) return;
 
-    // Comprobar que exista conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             'No hay conexión a internet. No se pudo agregar el producto.'
@@ -434,7 +443,6 @@ async function addProductDirectlyToOrder(itemIdentifier) {
         return;
     }
 
-    // Extraer el identificador numérico del producto.
     const id = parseInt(
         String(itemIdentifier)
             .replace('prod_', '')
@@ -443,83 +451,62 @@ async function addProductDirectlyToOrder(itemIdentifier) {
         10
     );
 
-    // Buscar el producto en el catálogo.
-    const prod = products.find(
-        p => Number(p.id) === id
-    );
+    const product = products.find(p => Number(p.id) === id);
+    if (!product) return;
 
-    // Detener la operación si el producto no existe.
-    if (!prod) return;
+    const orderItemData = {
+        uid: `_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`,
+        productId: product.id,
+        name: product.name,
+        finalPrice: Number(product.price) || 0,
+        modifications: [],
+        observation: '',
+        kitchenChecked: false,
+        billed: false,
+        sentToKitchen: false,
+        served: false,
+        pickedUp: false
+    };
+
+    const documentId = table._docId || `mesa_${table.id}`;
+    const finishMutation = beginTableMutation(targetTableId);
+    let committedTable = null;
 
     try {
-
-        // Crear el nuevo elemento de la comanda.
-        const orderItemData = {
-            uid: '_' + Math.random().toString(36).substr(2, 9),
-            productId: prod.id,
-            name: prod.name,
-            finalPrice: prod.price,
-            modifications: [],
-            observation: '',
-            kitchenChecked: false,
-            billed: false,
-            sentToKitchen: false,
-            served: false,
-            pickedUp: false
-        };
-
-        // Preparar una copia de los elementos actuales.
-        const currentItems = Array.isArray(table.items)
-            ? table.items
-            : [];
-
-        // Agregar el nuevo producto sin modificar todavía los datos locales.
-        const updatedItems = [
-            ...currentItems,
-            orderItemData
-        ];
-
-        // Obtener el identificador real del documento de Firestore.
-        const documentId = table._docId || `mesa_${table.id}`;
-
-        // Guardar la comanda directamente en Firebase.
-        await window.RestoposDB.update(
-            'mesas',
+        committedTable = await window.RestoposDB.updateTable(
             documentId,
-            {
-                items: updatedItems,
-                status: 'ocupada'
+            cloudTable => {
+                const currentItems = Array.isArray(cloudTable.items)
+                    ? cloudTable.items
+                    : [];
+
+                return {
+                    items: [...currentItems, orderItemData],
+                    status: 'ocupada'
+                };
             }
         );
 
-        // Actualizar los datos locales después del guardado exitoso.
-        table.items = updatedItems;
-        table.status = 'ocupada';
+        finishMutation(committedTable);
 
-        // Actualizar la fecha de modificación local.
         appConfig.lastUpdated = Date.now();
-
-        // Guardar los cambios en el almacenamiento local.
         saveData();
-
-        // Actualizar visualmente los productos de la comanda.
         renderPlusOrderItems();
 
         console.log(
             'RESTOPOS: Producto agregado a la comanda en Firebase:',
-            prod.name
+            product.name
         );
 
     } catch (error) {
+        finishMutation();
 
-        // Registrar el error para facilitar el diagnóstico.
         console.error(
             'RESTOPOS: Error agregando producto a Firebase:',
             error.code,
             error.message
         );
 
-        // Informar que el producto no pudo agregarse.
         showCustomAlert(
             'No se pudo agregar el producto a la comanda. Verifique su conexión e inténtelo nuevamente.'
         );
@@ -564,14 +551,14 @@ function renderPlusOrderItems() {
                     <input type="checkbox" ${isCheckedAttr} ${disabledAttr} onchange="updateItemKitchenCheck(${index}, this.checked)" style="width: 16px; height: 16px; cursor: pointer;">
                 </div>
                 <div style="padding-left: 2px; overflow: hidden;">
-                    <strong style="font-size: 0.78rem; display: block; color: var(--text);">${item.name}</strong>
+                    <strong style="font-size: 0.78rem; display: block; color: var(--text);">${escapeHTML(item.name)}</strong>
                     <div style="display: flex; align-items: center; flex-wrap: wrap;">
                         <span style="font-size: 0.7rem; color: var(--primary); font-weight: bold;">$${item.finalPrice.toLocaleString()}</span>
                         ${statusBadge}
                     </div>
                 </div>
                 <div style="padding: 0 2px;">
-                    <input type="text" value="${item.observation || ''}" ${disabledAttr} placeholder="Nota..." oninput="updateItemObservation(${index}, this.value)" style="width: 100%; padding: 0.25rem; font-size: 0.75rem; border: 1px solid var(--border); border-radius: 4px; box-sizing: border-box; background: ${isSentOrBilled ? '#f1f5f9' : 'var(--bg)'}; color: var(--text);">
+                    <input type="text" value="${escapeHTML(item.observation || '')}" ${disabledAttr} placeholder="Nota..." oninput="updateItemObservation(${index}, this.value)" style="width: 100%; padding: 0.25rem; font-size: 0.75rem; border: 1px solid var(--border); border-radius: 4px; box-sizing: border-box; background: ${isSentOrBilled ? '#f1f5f9' : 'var(--bg)'}; color: var(--text);">
                 </div>
                 <div style="text-align: center;">
                     <button onclick="removePlusOrderItem(${index})" class="action-btn" title="Eliminar" style="font-size: 0.9rem; background: none; border: none; cursor: ${isSentOrBilled ? 'not-allowed' : 'pointer'}; color: ${isSentOrBilled ? '#cbd5e1' : '#ef4444'};" ${disabledAttr}>🗑️</button>
@@ -603,12 +590,9 @@ function renderPlusOrderItems() {
  * ==========================================================
  */
 
+
 async function updateItemKitchenCheck(index, isChecked) {
-
-    // Capturar el identificador de la mesa al iniciar la operación.
     const targetTableId = currentTableId;
-
-    // Buscar la mesa que tiene abierta el usuario.
     const table = tables.find(
         t => Number(t.id) === Number(targetTableId)
     );
@@ -616,10 +600,26 @@ async function updateItemKitchenCheck(index, isChecked) {
     if (!table || !Array.isArray(table.items)) return;
 
     const item = table.items[index];
-
     if (!item) return;
 
-    // Impedir cambios en productos enviados o facturados.
+    const itemUid = item.uid;
+    const previousChecked = item.kitchenChecked === true;
+
+    if (!itemUid) {
+        showCustomAlert(
+            'El producto no tiene un identificador único.'
+        );
+        return;
+    }
+
+    if (kitchenSendingTables[String(targetTableId)]) {
+        renderPlusOrderItems();
+        showCustomAlert(
+            'La comanda se está enviando. Espere a que termine el proceso.'
+        );
+        return;
+    }
+
     if (item.sentToKitchen || item.billed) {
         renderPlusOrderItems();
         return;
@@ -627,51 +627,38 @@ async function updateItemKitchenCheck(index, isChecked) {
 
     if (!navigator.onLine) {
         renderPlusOrderItems();
-
         showCustomAlert(
             'No hay conexión a internet. No se pudo actualizar la selección.'
         );
         return;
     }
 
+    const finishMutation = beginTableMutation(targetTableId);
+    let mutationFinished = false;
+
+    const finish = record => {
+        if (mutationFinished) return;
+        mutationFinished = true;
+        finishMutation(record || null);
+    };
+
     try {
-
-        // Actualizar inmediatamente el estado local.
-        const updatedItems = table.items.map(
-            (currentItem, currentIndex) => {
-
-                if (currentIndex === index) {
-                    return {
-                        ...currentItem,
-                        kitchenChecked: isChecked
-                    };
-                }
-
-                return currentItem;
-            }
+        // Actualización optimista protegida frente a snapshots entrantes.
+        table.items = table.items.map((currentItem, currentIndex) =>
+            currentIndex === index
+                ? { ...currentItem, kitchenChecked: isChecked }
+                : currentItem
         );
 
-        // Actualizar la mesa local antes de iniciar el guardado.
-        table.items = updatedItems;
-
-        // Actualizar la interfaz inmediatamente.
         saveData();
         renderPlusOrderItems();
 
-        // Identificar el documento de Firestore.
-        const documentId =
-            table._docId || `mesa_${table.id}`;
-
-        // Obtener la cola de guardados anterior.
         const previousSave =
             window.kitchenCheckSaveQueue || Promise.resolve();
 
-        // Encolar el nuevo guardado.
         const currentSave = previousSave
             .catch(() => { })
             .then(async () => {
-
-                // Buscar nuevamente la mesa original de esta operación.
                 const latestTable = tables.find(
                     t => Number(t.id) === Number(targetTableId)
                 );
@@ -680,21 +667,54 @@ async function updateItemKitchenCheck(index, isChecked) {
                     throw new Error('No se encontró la mesa.');
                 }
 
-                // Guardar el estado más reciente en Firebase.
-                await window.RestoposDB.update(
-                    'mesas',
+                const documentId =
+                    latestTable._docId || `mesa_${latestTable.id}`;
+
+                return window.RestoposDB.updateTable(
                     documentId,
-                    {
-                        items: latestTable.items
+                    cloudTable => {
+                        const cloudItems = Array.isArray(cloudTable.items)
+                            ? cloudTable.items
+                            : [];
+
+                        let itemUpdated = false;
+
+                        const updatedCloudItems = cloudItems.map(cloudItem => {
+                            if (cloudItem.uid !== itemUid) {
+                                return cloudItem;
+                            }
+
+                            if (cloudItem.sentToKitchen || cloudItem.billed) {
+                                throw new Error(
+                                    'El producto ya fue enviado o facturado.'
+                                );
+                            }
+
+                            itemUpdated = true;
+
+                            return {
+                                ...cloudItem,
+                                kitchenChecked: isChecked
+                            };
+                        });
+
+                        if (!itemUpdated) {
+                            throw new Error(
+                                'No se encontró el producto en Firebase.'
+                            );
+                        }
+
+                        return { items: updatedCloudItems };
                     }
                 );
             });
 
-        // Guardar la referencia de la operación pendiente.
-        window.kitchenCheckSaveQueue = currentSave;
+        // La cola compartida siempre debe quedar resuelta aunque falle
+        // esta operación; el error se gestiona con la promesa original.
+        window.kitchenCheckSaveQueue = currentSave.catch(() => { });
 
-        // Esperar a que termine este guardado.
-        await currentSave;
+        const committedTable = await currentSave;
+        finish(committedTable);
 
         console.log(
             'RESTOPOS: Selección guardada correctamente:',
@@ -703,6 +723,7 @@ async function updateItemKitchenCheck(index, isChecked) {
         );
 
     } catch (error) {
+        let latestCloudTable = null;
 
         console.error(
             'RESTOPOS: Error actualizando selección para cocina:',
@@ -710,11 +731,52 @@ async function updateItemKitchenCheck(index, isChecked) {
             error.message
         );
 
+        try {
+            const latestTable = tables.find(
+                t => Number(t.id) === Number(targetTableId)
+            );
+
+            if (latestTable) {
+                const documentId =
+                    latestTable._docId || `mesa_${latestTable.id}`;
+
+                latestCloudTable = await window.RestoposDB.getById(
+                    'mesas',
+                    documentId
+                );
+            }
+        } catch (syncError) {
+            console.error(
+                'RESTOPOS: No fue posible recuperar la mesa desde Firebase:',
+                syncError
+            );
+        }
+
+        if (!latestCloudTable) {
+            const currentLocalTable = tables.find(
+                t => Number(t.id) === Number(targetTableId)
+            );
+
+            if (currentLocalTable && Array.isArray(currentLocalTable.items)) {
+                currentLocalTable.items = currentLocalTable.items.map(
+                    currentItem => currentItem.uid === itemUid
+                        ? { ...currentItem, kitchenChecked: previousChecked }
+                        : currentItem
+                );
+            }
+        }
+
+        finish(latestCloudTable);
+        if (String(currentTableId) === String(targetTableId)) {
+            renderPlusOrderItems();
+        }
+
         showCustomAlert(
-            'No se pudo guardar la selección en Firebase. Verifique su conexión.'
+            'No se pudo guardar la selección en Firebase. Se intentó recuperar el estado del servidor. Verifique su conexión.'
         );
     }
 }
+
 
 
 
@@ -724,96 +786,237 @@ async function updateItemKitchenCheck(index, isChecked) {
  * Actualiza inmediatamente la observación en memoria
  * y programa su sincronización con Firebase después
  * de 700 ms sin nuevas modificaciones.
+ * Registra las promesas de guardado para permitir que
+ * el envío de comandas espere su sincronización.
  * ==========================================================
  */
-function updateItemObservation(index, textValue) {
 
-    // Buscar la mesa que tiene abierta el usuario.
+function updateItemObservation(index, textValue) {
+    const targetTableId = currentTableId;
     const table = tables.find(
-        t => Number(t.id) === Number(currentTableId)
+        t => Number(t.id) === Number(targetTableId)
     );
 
-    // Verificar que la mesa y sus platos existan.
     if (!table || !Array.isArray(table.items)) return;
 
-    // Obtener el plato correspondiente.
     const item = table.items[index];
-
-    // Detener la operación si el plato no existe.
     if (!item) return;
 
-    // Impedir modificaciones en platos enviados o facturados.
+    if (kitchenSendingTables[String(targetTableId)]) {
+        renderPlusOrderItems();
+        showCustomAlert(
+            'La comanda se está enviando. Espere a que termine el proceso.'
+        );
+        return;
+    }
+
     if (item.sentToKitchen || item.billed) {
         renderPlusOrderItems();
         return;
     }
 
-    // Actualizar inmediatamente los datos locales.
+    const itemUid = item.uid;
+
+    if (!itemUid) {
+        showCustomAlert(
+            'El producto no tiene un identificador único.'
+        );
+        return;
+    }
+
+    const previousObservation = item.observation || '';
+    const previousModifications = Array.isArray(item.modifications)
+        ? [...item.modifications]
+        : [];
+
     item.observation = textValue;
     item.modifications = textValue
         ? [`Nota: ${textValue}`]
         : [];
 
-    // Guardar el cambio localmente.
     saveData();
 
-    // Identificar de forma única la observación que se está editando.
-    const timerKey = `${currentTableId}_${item.uid}`;
+    const timerKey = `${targetTableId}_${itemUid}`;
 
-    // Cancelar el guardado anterior si el usuario sigue escribiendo.
     if (observationSaveTimers[timerKey]) {
         clearTimeout(observationSaveTimers[timerKey]);
     }
 
-    // Programar el guardado en Firebase después de 700 ms.
-    observationSaveTimers[timerKey] = setTimeout(async () => {
+    // Mantener un único bloqueo por producto durante toda la edición
+    // y el guardado, aunque el usuario escriba varias veces.
+    if (!observationSaveReleases[timerKey]) {
+        observationSaveReleases[timerKey] =
+            beginTableMutation(targetTableId);
+    }
 
-        try {
+    const releaseMutation = observationSaveReleases[timerKey];
 
-            // Comprobar que exista conexión a internet.
-            if (!navigator.onLine) {
-                throw new Error('No hay conexión a internet.');
-            }
+    let timerId;
 
-            // Obtener el identificador real del documento de Firestore.
-            const documentId = table._docId || `mesa_${table.id}`;
+    const savePromise = new Promise(resolve => {
+        timerId = setTimeout(async () => {
+            let committedTable = null;
+            let currentWrite = null;
 
-            // Guardar la lista actualizada de platos en Firebase.
-            await window.RestoposDB.update(
-                'mesas',
-                documentId,
-                {
-                    items: table.items
+            try {
+                // Si ya existe una edición más reciente, esta ejecución
+                // no debe guardar el texto anterior.
+                if (observationSavePromises[timerKey] !== savePromise) {
+                    return;
                 }
-            );
 
-            console.log(
-                'RESTOPOS: Observación guardada en Firebase.',
-                item.name
-            );
+                if (!navigator.onLine) {
+                    throw new Error('No hay conexión a internet.');
+                }
 
-        } catch (error) {
+                const latestTable = tables.find(
+                    t => Number(t.id) === Number(targetTableId)
+                );
 
-            // Registrar el error para facilitar su diagnóstico.
-            console.error(
-                'RESTOPOS: Error guardando observación:',
-                error.code,
-                error.message
-            );
+                if (!latestTable) {
+                    throw new Error('No se encontró la mesa.');
+                }
 
-            // Informar del problema sin interrumpir la escritura.
-            showCustomAlert(
-                'No se pudo guardar la observación en Firebase. Verifique su conexión.'
-            );
+                const documentId =
+                    latestTable._docId || `mesa_${latestTable.id}`;
 
-        } finally {
+                // Serializar escrituras del mismo producto para que una
+                // observación antigua no pueda sobrescribir la más nueva.
+                const previousWrite =
+                    observationSaveWriteQueues[timerKey] || Promise.resolve();
 
-            // Liberar el temporizador utilizado por este plato.
-            delete observationSaveTimers[timerKey];
-        }
+                currentWrite = previousWrite
+                    .catch(() => { })
+                    .then(() => window.RestoposDB.updateTable(
+                        documentId,
+                        cloudTable => {
+                            const cloudItems = Array.isArray(cloudTable.items)
+                                ? cloudTable.items
+                                : [];
 
-    }, 700);
+                            let itemFound = false;
+
+                            const updatedItems = cloudItems.map(cloudItem => {
+                                if (cloudItem.uid !== itemUid) {
+                                    return cloudItem;
+                                }
+
+                                if (cloudItem.sentToKitchen || cloudItem.billed) {
+                                    throw new Error(
+                                        'El producto ya fue enviado o facturado.'
+                                    );
+                                }
+
+                                itemFound = true;
+
+                                return {
+                                    ...cloudItem,
+                                    observation: textValue,
+                                    modifications: textValue
+                                        ? [`Nota: ${textValue}`]
+                                        : []
+                                };
+                            });
+
+                            if (!itemFound) {
+                                throw new Error(
+                                    'No se encontró el producto en Firebase.'
+                                );
+                            }
+
+                            return { items: updatedItems };
+                        }
+                    ));
+
+                observationSaveWriteQueues[timerKey] = currentWrite;
+                committedTable = await currentWrite;
+
+                console.log(
+                    'RESTOPOS: Observación guardada en Firebase.',
+                    item.name
+                );
+
+            } catch (error) {
+                console.error(
+                    'RESTOPOS: Error guardando observación:',
+                    error.code,
+                    error.message
+                );
+
+                // Recuperar el registro actual para no dejar una nota
+                // local que Firebase no haya confirmado.
+                try {
+                    const latestTable = tables.find(
+                        t => Number(t.id) === Number(targetTableId)
+                    );
+
+                    if (latestTable) {
+                        const documentId =
+                            latestTable._docId || `mesa_${latestTable.id}`;
+
+                        committedTable = await window.RestoposDB.getById(
+                            'mesas',
+                            documentId
+                        );
+                    }
+                } catch (syncError) {
+                    console.error(
+                        'RESTOPOS: No se pudo recuperar la observación:',
+                        syncError
+                    );
+                }
+
+                if (!committedTable) {
+                    const currentLocalTable = tables.find(
+                        t => Number(t.id) === Number(targetTableId)
+                    );
+
+                    if (currentLocalTable && Array.isArray(currentLocalTable.items)) {
+                        currentLocalTable.items = currentLocalTable.items.map(
+                            currentItem => currentItem.uid === itemUid
+                                ? {
+                                    ...currentItem,
+                                    observation: previousObservation,
+                                    modifications: previousModifications
+                                }
+                                : currentItem
+                        );
+                    }
+                }
+
+                showCustomAlert(
+                    'No se pudo guardar la observación en Firebase. Verifique su conexión.'
+                );
+
+            } finally {
+                if (observationSavePromises[timerKey] === savePromise) {
+                    delete observationSavePromises[timerKey];
+                    delete observationSaveTimers[timerKey];
+                    delete observationSaveReleases[timerKey];
+
+                    releaseMutation(committedTable);
+                    if (String(currentTableId) === String(targetTableId)) {
+                        renderPlusOrderItems();
+                    }
+                }
+
+                if (
+                    currentWrite &&
+                    observationSaveWriteQueues[timerKey] === currentWrite
+                ) {
+                    delete observationSaveWriteQueues[timerKey];
+                }
+
+                resolve();
+            }
+        }, 700);
+
+        observationSaveTimers[timerKey] = timerId;
+    });
+
+    observationSavePromises[timerKey] = savePromise;
 }
+
 
 
 /**
@@ -824,28 +1027,21 @@ function updateItemObservation(index, textValue) {
  * ==========================================================
  */
 async function removePlusOrderItem(index) {
-
-    // Buscar la mesa que tiene abierta el usuario.
+    const targetTableId = currentTableId;
     const table = tables.find(
-        t => Number(t.id) === Number(currentTableId)
+        t => Number(t.id) === Number(targetTableId)
     );
 
-    // Verificar que la mesa exista y tenga una lista de platos.
     if (!table || !Array.isArray(table.items)) return;
 
-    // Buscar el producto que se desea eliminar.
     const item = table.items[index];
-
-    // Comprobar que el producto exista.
     if (!item) return;
 
-    // Impedir la eliminación de platos que ya fueron facturados.
     if (item.billed) {
         showCustomAlert('Este plato ya fue facturado.');
         return;
     }
 
-    // Impedir la eliminación de platos que ya fueron enviados a cocina.
     if (item.sentToKitchen) {
         showCustomAlert(
             'Este plato ya fue enviado a cocina y no se puede eliminar.'
@@ -853,7 +1049,6 @@ async function removePlusOrderItem(index) {
         return;
     }
 
-    // Comprobar que exista conexión a internet.
     if (!navigator.onLine) {
         showCustomAlert(
             'No hay conexión a internet. No se pudo eliminar el producto.'
@@ -861,42 +1056,60 @@ async function removePlusOrderItem(index) {
         return;
     }
 
+    const itemUid = item.uid;
+    if (!itemUid) {
+        showCustomAlert('El producto no tiene un identificador único.');
+        return;
+    }
+
+    const documentId = table._docId || `mesa_${table.id}`;
+    const finishMutation = beginTableMutation(targetTableId);
+    let committedTable = null;
+
     try {
-
-        // Crear una copia de la lista sin el producto seleccionado.
-        const updatedItems = table.items.filter(
-            (currentItem, currentIndex) => currentIndex !== index
-        );
-
-        // Mantener el comportamiento actual cuando la mesa queda vacía.
-        const updatedStatus = updatedItems.length === 0
-            ? 'libre'
-            : 'ocupada';
-
-        // Obtener el identificador real del documento de Firestore.
-        const documentId = table._docId || `mesa_${table.id}`;
-
-        // Guardar la eliminación directamente en Firebase.
-        await window.RestoposDB.update(
-            'mesas',
+        committedTable = await window.RestoposDB.updateTable(
             documentId,
-            {
-                items: updatedItems,
-                status: updatedStatus
+            cloudTable => {
+                const cloudItems = Array.isArray(cloudTable.items)
+                    ? cloudTable.items
+                    : [];
+
+                const cloudItem = cloudItems.find(
+                    currentItem => currentItem.uid === itemUid
+                );
+
+                if (!cloudItem) {
+                    throw new Error('El producto ya no existe en la mesa.');
+                }
+
+                if (cloudItem.sentToKitchen || cloudItem.billed) {
+                    throw new Error(
+                        'El producto ya fue enviado o facturado y no se puede eliminar.'
+                    );
+                }
+
+                const updatedItems = cloudItems.filter(
+                    currentItem => currentItem.uid !== itemUid
+                );
+
+                const receipts = Array.isArray(cloudTable.receipts)
+                    ? cloudTable.receipts
+                    : [];
+
+                return {
+                    items: updatedItems,
+                    status:
+                        updatedItems.length === 0 && receipts.length === 0
+                            ? 'libre'
+                            : 'ocupada'
+                };
             }
         );
 
-        // Actualizar los datos locales después del guardado exitoso.
-        table.items = updatedItems;
-        table.status = updatedStatus;
+        finishMutation(committedTable);
 
-        // Actualizar la fecha de modificación local.
         appConfig.lastUpdated = Date.now();
-
-        // Guardar los cambios en el almacenamiento local.
         saveData();
-
-        // Actualizar visualmente la comanda y el total.
         renderPlusOrderItems();
 
         console.log(
@@ -904,17 +1117,17 @@ async function removePlusOrderItem(index) {
         );
 
     } catch (error) {
+        finishMutation();
 
-        // Registrar el error para facilitar el diagnóstico.
         console.error(
             'RESTOPOS: Error eliminando producto de Firebase:',
             error.code,
             error.message
         );
 
-        // Informar que no se pudo completar la eliminación.
         showCustomAlert(
-            'No se pudo eliminar el producto. Verifique su conexión e inténtelo nuevamente.'
+            error.message ||
+            'No se pudo eliminar el producto. Verifique la conexión e inténtelo nuevamente.'
         );
     }
 }

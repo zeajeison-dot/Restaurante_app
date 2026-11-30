@@ -307,6 +307,76 @@ window.RestoposDB = (() => {
         return getDatabase().runTransaction(callback);
     }
 
+
+    /**
+     * Actualizar una mesa leyendo primero su estado más reciente.
+     *
+     * updater debe ser una función síncrona y sin efectos secundarios.
+     * Debe devolver un objeto con los campos que se desean actualizar,
+     * o null si no se requiere ninguna escritura.
+     *
+     * _revision se incrementa dentro de la transacción para que los
+     * listeners puedan distinguir versiones antiguas y recientes.
+     */
+    async function updateTable(documentId, updater) {
+        requireAuth();
+
+        if (!documentId) {
+            throw new Error('Se requiere el ID del documento de la mesa.');
+        }
+
+        if (typeof updater !== 'function') {
+            throw new Error('Se requiere una función para actualizar la mesa.');
+        }
+
+        const documentRef = getCollection('mesas')
+            .doc(String(documentId));
+
+        return getDatabase().runTransaction(async transaction => {
+            const snapshot = await transaction.get(documentRef);
+
+            if (!snapshot.exists) {
+                throw new Error('La mesa no existe en Firebase.');
+            }
+
+            const currentTable = {
+                ...snapshot.data(),
+                _docId: snapshot.id
+            };
+
+            const changes = updater(currentTable);
+
+            if (changes === null) {
+                return currentTable;
+            }
+
+            if (
+                !changes ||
+                typeof changes !== 'object' ||
+                Array.isArray(changes)
+            ) {
+                throw new Error('La actualización de la mesa no es válida.');
+            }
+
+            const revision = (Number(currentTable._revision) || 0) + 1;
+            const updatedAt = Date.now();
+
+            const updateData = {
+                ...changes,
+                _revision: revision,
+                updatedAt
+            };
+
+            transaction.update(documentRef, updateData);
+
+            return {
+                ...currentTable,
+                ...updateData,
+                _docId: snapshot.id
+            };
+        });
+    }
+
     /**
      * API pública de RESTOPOS.
      */
@@ -320,7 +390,8 @@ window.RestoposDB = (() => {
         listenCollection,
         listenDocument,
         runBatch,
-        runTransaction
+        runTransaction,
+        updateTable
     };
 
 })();

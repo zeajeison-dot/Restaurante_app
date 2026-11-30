@@ -1,4 +1,19 @@
 /**
+ * Escapa texto dinámico antes de insertarlo en plantillas HTML.
+ * Evita que nombres y observaciones guardados en Firestore
+ * puedan interpretarse como etiquetas o atributos ejecutables.
+ */
+function escapeHTML(value) {
+    return String(value ?? '').replace(/[&<>"']/g, character => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    }[character]));
+}
+
+/**
  * Carga los datos operativos desde Firebase Firestore.
  * Obtiene las mesas, los productos y la configuración general.
  * Clasifica los productos en productos, bebidas y adicionales.
@@ -16,8 +31,8 @@ async function loadDataFromCloud() {
                 window.RestoposDB.getById('configuracion', 'general')
             ]);
 
-        // MESAS
-        tables = cloudTables;
+        // MESAS: incorporar datos sin sobrescribir operaciones locales pendientes.
+        applyCloudTablesSnapshot(cloudTables);
 
         // PRODUCTOS
         products = cloudProducts;

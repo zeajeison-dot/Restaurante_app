@@ -15,85 +15,67 @@
  * ==========================================================
  */
 
+
 async function sendOrderToKitchen() {
     if (!navigator.onLine) {
         showCustomAlert('No hay conexión a Internet. No se puede enviar la comanda.');
         return;
     }
 
-    const localTable = tables.find(
-        t => Number(t.id) === Number(currentTableId)
+    const targetTableId = currentTableId;
+    const initialTable = tables.find(
+        t => Number(t.id) === Number(targetTableId)
     );
 
-    if (!localTable) {
+    if (!initialTable) {
         showCustomAlert('No se encontró la mesa seleccionada.');
         return;
     }
 
-    try {
-        const documentId = localTable._docId || `mesa_${localTable.id}`;
+    const tableKey = String(targetTableId);
 
-        // Esperar a que terminen las actualizaciones de selección.
+    if (kitchenSendingTables[tableKey]) {
+        showCustomAlert('La comanda ya se está enviando. Espere un momento.');
+        return;
+    }
+
+    kitchenSendingTables[tableKey] = true;
+
+    const finishMutation = beginTableMutation(targetTableId);
+    let committedTable = null;
+
+    try {
+        // Esperar a que terminen las selecciones iniciadas antes del bloqueo.
         if (window.kitchenCheckSaveQueue) {
             await window.kitchenCheckSaveQueue;
         }
 
-        // Obtener la versión más reciente de la mesa.
-        const cloudTable = await window.RestoposDB.getById(
-            'mesas',
-            documentId
-        );
+        // Esperar a que terminen todas las observaciones pendientes de esta mesa.
+        const observationPrefix = `${targetTableId}_`;
 
-        if (!cloudTable) {
-            showCustomAlert('No se encontró la mesa en Firebase.');
-            return;
+        while (true) {
+            const pendingObservations = Object.entries(
+                observationSavePromises
+            )
+                .filter(([key]) => key.startsWith(observationPrefix))
+                .map(([, promise]) => promise);
+
+            if (pendingObservations.length === 0) break;
+
+            await Promise.all(pendingObservations);
         }
 
-        // Conservar las observaciones locales antes de sincronizar.
-        const localItems = Array.isArray(localTable.items)
-            ? localTable.items
-            : [];
-
-        const cloudItems = Array.isArray(cloudTable.items)
-            ? cloudTable.items
-            : [];
-
-        // Recuperar los datos más recientes de Firebase
-        // sin perder las observaciones que aún están en memoria.
-        localTable.items = cloudItems.map(cloudItem => {
-
-            const localItem = localItems.find(
-                item => item.uid && item.uid === cloudItem.uid
-            );
-
-            if (!localItem) {
-                return cloudItem;
-            }
-
-            return {
-                ...cloudItem,
-                observation: localItem.observation ?? cloudItem.observation ?? '',
-                modifications: localItem.modifications ?? cloudItem.modifications ?? []
-            };
-
-        });
-
-        localTable.status = cloudTable.status || 'libre';
-
-        const itemsToSend = localTable.items.filter(
-            item =>
-                item.sentToKitchen !== true &&
-                item.kitchenChecked === true
+        const localTable = tables.find(
+            t => Number(t.id) === Number(targetTableId)
         );
 
-        if (itemsToSend.length === 0) {
-            saveData();
-            renderPlusOrderItems();
-            showCustomAlert('Seleccione al menos un producto para enviar a cocina.');
-            return;
+        if (!localTable) {
+            throw new Error('No se encontró la mesa seleccionada.');
         }
 
-        // Obtener la configuración más reciente de Firebase.
+        const documentId =
+            localTable._docId || `mesa_${localTable.id}`;
+
         const cloudConfig = await window.RestoposDB.getById(
             'configuracion',
             'general'
@@ -104,14 +86,16 @@ async function sendOrderToKitchen() {
             ...(cloudConfig || {})
         };
 
-        const entryTimer = Number(effectiveConfig.kitchenEntryTimerMinutes) || 5;
-        const entryAlarm = Number(effectiveConfig.kitchenEntryAlarmPercent) || 25;
-        const mainTimer = Number(effectiveConfig.kitchenMainTimerMinutes) || 15;
-        const mainAlarm = Number(effectiveConfig.kitchenMainAlarmPercent) || 25;
+        const entryTimer =
+            Number(effectiveConfig.kitchenEntryTimerMinutes) || 5;
+        const entryAlarm =
+            Number(effectiveConfig.kitchenEntryAlarmPercent) || 25;
+        const mainTimer =
+            Number(effectiveConfig.kitchenMainTimerMinutes) || 15;
+        const mainAlarm =
+            Number(effectiveConfig.kitchenMainAlarmPercent) || 25;
 
         const now = Date.now();
-
-        // Identificador único para los lotes de esta operación.
         const operationId =
             `${now}_${Math.random().toString(36).slice(2, 8)}`;
 
@@ -120,79 +104,101 @@ async function sendOrderToKitchen() {
             principales: `${operationId}_principales`
         };
 
-        // Clasificar y marcar cada producto seleccionado.
-        const updatedItems = localTable.items.map(item => {
-            if (
-                item.sentToKitchen === true ||
-                item.kitchenChecked !== true
-            ) {
-                return item;
-            }
-
-            const product = products.find(
-                p => Number(p.id) === Number(item.productId)
-            );
-
-            const category = normalizeCategory(product?.category);
-
-            const group = ['sopas', 'bebidas'].includes(category)
-                ? 'entradas'
-                : 'principales';
-
-            const timerMinutes = group === 'entradas'
-                ? entryTimer
-                : mainTimer;
-
-            const alarmPercent = group === 'entradas'
-                ? entryAlarm
-                : mainAlarm;
-
-            return {
-                ...item,
-                sentToKitchen: true,
-                served: false,
-                pickedUp: false,
-                sentAt: now,
-                kitchenBatchId: batchIds[group],
-                kitchenGroup: group,
-                kitchenTimerMinutes: timerMinutes,
-                kitchenAlarmPercent: alarmPercent,
-                kitchenChecked: true
-            };
-        });
-
-        // Guardar los dos grupos en una sola actualización de la mesa.
-        await window.RestoposDB.update(
-            'mesas',
+        committedTable = await window.RestoposDB.updateTable(
             documentId,
-            {
-                items: updatedItems,
-                status: 'ocupada'
+            cloudTable => {
+                const currentItems = Array.isArray(cloudTable.items)
+                    ? cloudTable.items
+                    : [];
+
+                const selectedItems = currentItems.filter(
+                    item =>
+                        item.sentToKitchen !== true &&
+                        item.billed !== true &&
+                        item.kitchenChecked === true
+                );
+
+                if (selectedItems.length === 0) {
+                    return null;
+                }
+
+                if (selectedItems.some(item => !item.uid)) {
+                    throw new Error(
+                        'Hay productos seleccionados sin identificador único. Actualice la comanda antes de enviarla.'
+                    );
+                }
+
+                const selectedUids = new Set(
+                    selectedItems.map(item => item.uid)
+                );
+
+                const updatedItems = currentItems.map(item => {
+                    if (!selectedUids.has(item.uid)) {
+                        return item;
+                    }
+
+                    const product = products.find(
+                        p => Number(p.id) === Number(item.productId)
+                    );
+
+                    const category = normalizeCategory(product?.category);
+
+                    const group = ['sopas', 'bebidas'].includes(category)
+                        ? 'entradas'
+                        : 'principales';
+
+                    return {
+                        ...item,
+                        sentToKitchen: true,
+                        served: false,
+                        pickedUp: false,
+                        sentAt: now,
+                        kitchenBatchId: batchIds[group],
+                        kitchenGroup: group,
+                        kitchenTimerMinutes:
+                            group === 'entradas' ? entryTimer : mainTimer,
+                        kitchenAlarmPercent:
+                            group === 'entradas' ? entryAlarm : mainAlarm,
+                        kitchenChecked: true
+                    };
+                });
+
+                return {
+                    items: updatedItems,
+                    status: 'ocupada'
+                };
             }
         );
 
-        // Actualizar el estado local.
-        localTable.items = updatedItems;
-        localTable.status = 'ocupada';
+        const sentItems = (committedTable.items || []).filter(
+            item =>
+                item.kitchenBatchId === batchIds.entradas ||
+                item.kitchenBatchId === batchIds.principales
+        );
 
-        // Actualizar configuración local con la versión más reciente.
-        appConfig = {
-            ...appConfig,
-            ...(cloudConfig || {})
-        };
-
-        appConfig.lastUpdated = now;
-
-        saveData();
-        renderPlusOrderItems();
-
-        const entryCount = updatedItems.filter(
+        const entryCount = sentItems.filter(
             item => item.kitchenBatchId === batchIds.entradas
         ).length;
 
-        const mainCount = updatedItems.filter(
+        const mainCount = sentItems.filter(
             item => item.kitchenBatchId === batchIds.principales
         ).length;
+
+        if (sentItems.length === 0) {
+            showCustomAlert(
+                'Seleccione al menos un producto para enviar a cocina.'
+            );
+            return;
+        }
+
+        appConfig = {
+            ...appConfig,
+            ...(cloudConfig || {}),
+            lastUpdated: now
+        };
+
+        saveData();
+        renderPlusOrderItems();
 
         let message = 'Comanda enviada correctamente a cocina.';
 
@@ -205,7 +211,6 @@ async function sendOrderToKitchen() {
         }
 
         showCustomAlert(message);
-
         await showSection('tables-section');
 
     } catch (error) {
@@ -215,13 +220,15 @@ async function sendOrderToKitchen() {
         );
 
         showCustomAlert(
+            error.message ||
             'No fue posible enviar la comanda a cocina. Verifique la conexión e inténtelo nuevamente.'
         );
+
+    } finally {
+        finishMutation(committedTable);
+        delete kitchenSendingTables[tableKey];
     }
 }
-
-
-
 
 
 
@@ -467,7 +474,7 @@ function renderKitchenOrders() {
                 ">
                     <!-- NOMBRE DEL PRODUCTO HTML-->
                     <strong style="font-size:20px;">
-                    ${item.name}
+                    ${escapeHTML(item.name)}
                     </strong>
 
                     ${item.observation
@@ -485,7 +492,7 @@ function renderKitchenOrders() {
                                 line-height:1.4;
                             ">
                                 ⚠️ OBSERVACIÓN:
-                                <div>${item.observation}</div>
+                                <div>${escapeHTML(item.observation)}</div>
                             </div>
                         `
                     : ''
@@ -524,7 +531,7 @@ function renderKitchenOrders() {
                     font-weight:800;
                     text-align:left;
                 ">
-                    ${batch.tableName}
+                    ${escapeHTML(batch.tableName)}
                 </div>
 
 
@@ -737,77 +744,72 @@ async function markBatchServed(tableId, batchId) {
     };
 
     // ==================================================
-        // CONFIRMAR SERVICIO DEL LOTE
-        // Consultar la versión más reciente de Firestore
-        // para evitar sobrescribir cambios de otros usuarios.
-        // ==================================================
+    // CONFIRMAR SERVICIO DEL LOTE
+    // Consultar la versión más reciente de Firestore
+    // para evitar sobrescribir cambios de otros usuarios.
+    // ==================================================
     confirmButton.onclick = async () => {
         confirmButton.disabled = true;
         confirmButton.textContent = 'Procesando...';
 
         try {
-            // Obtener nuevamente la mesa actualizada desde Firebase.
             const documentId = table._docId || `mesa_${table.id}`;
+            const finishMutation = beginTableMutation(tableId);
+            let committedTable = null;
 
-            const latestTable = await window.RestoposDB.getById(
-                'mesas',
-                documentId
-            );
+            try {
+                committedTable = await window.RestoposDB.updateTable(
+                    documentId,
+                    cloudTable => {
+                        const latestItems = Array.isArray(cloudTable.items)
+                            ? cloudTable.items
+                            : [];
 
-            if (!latestTable) {
-                throw new Error('No se encontró la mesa en Firebase.');
+                        let batchUpdated = false;
+
+                        const updatedItems = latestItems.map(item => {
+                            if (!item.sentToKitchen || item.served) {
+                                return item;
+                            }
+
+                            const belongsToBatch = item.kitchenBatchId
+                                ? item.kitchenBatchId === batchId
+                                : `legacy_${item.sentAt}` === batchId;
+
+                            if (!belongsToBatch) return item;
+
+                            batchUpdated = true;
+
+                            return {
+                                ...item,
+                                served: true,
+                                pickedUp: false
+                            };
+                        });
+
+                        if (!batchUpdated) {
+                            throw new Error(
+                                'Este lote ya no tiene productos pendientes.'
+                            );
+                        }
+
+                        return { items: updatedItems };
+                    }
+                );
+
+                finishMutation(committedTable);
+
+                appConfig.lastUpdated = Date.now();
+                saveData();
+                renderKitchenOrders();
+
+                modal.style.display = 'none';
+                showCustomAlert('Comanda atendida correctamente.');
+
+            } catch (error) {
+                finishMutation();
+                throw error;
             }
-
-            const latestItems = Array.isArray(latestTable.items)
-                ? latestTable.items
-                : [];
-
-            // Actualizar únicamente los productos del lote seleccionado.
-            const updatedItems = latestItems.map(item => {
-                if (!item.sentToKitchen || item.served) {
-                    return item;
-                }
-
-                const belongsToBatch = item.kitchenBatchId
-                    ? item.kitchenBatchId === batchId
-                    : `legacy_${item.sentAt}` === batchId;
-
-                if (!belongsToBatch) {
-                    return item;
-                }
-
-                return {
-                    ...item,
-                    served: true,
-                    pickedUp: false
-                };
-            });
-
-            await window.RestoposDB.update(
-                'mesas',
-                documentId,
-                {
-                    items: updatedItems
-                }
-            );
-
-            // Actualizar la mesa local más reciente.
-            const currentTable = tables.find(
-                t => Number(t.id) === Number(tableId)
-            );
-
-            if (currentTable) {
-                currentTable.items = updatedItems;
-            }
-
-            appConfig.lastUpdated = Date.now();
-            saveData();
-
-            renderKitchenOrders();
-
-            modal.style.display = 'none';
-
-            showCustomAlert('Comanda atendida correctamente.');
 
         } catch (error) {
             console.error(

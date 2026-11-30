@@ -18,10 +18,13 @@
  * - setupUserSession().
  * - showCustomAlert().
  */
-window.onload = function() {
-    auth.onAuthStateChanged(async function(firebaseUser) {
+window.onload = function () {
+    auth.onAuthStateChanged(async function (firebaseUser) {
 
         if (!firebaseUser) {
+            if (window.RestoposTableRealtime) {
+                window.RestoposTableRealtime.stop();
+            }
             localStorage.removeItem('restopos_logged');
             localStorage.removeItem('restopos_current_user');
             localStorage.removeItem('restopos_current_role');
@@ -54,11 +57,29 @@ window.onload = function() {
             localStorage.setItem('restopos_current_user', userData.nombre || userData.email);
             localStorage.setItem('restopos_current_role', userData.rol);
 
+            // Cargar configuración general antes de mostrar los módulos.
+            // La función también carga la lista de usuarios para administración.
+            if (typeof loadUsersAndConfigFromCloud === 'function') {
+                const configLoaded = await loadUsersAndConfigFromCloud();
+
+                if (!configLoaded) {
+                    console.warn(
+                        'RESTOPOS: Se utilizará la configuración local disponible.'
+                    );
+                }
+            }
+
             setupUserSession(
                 userData.nombre || userData.email,
                 userData.rol,
                 false
             );
+            if (
+                userData.role === 'mesero' &&
+                window.RestoposTableRealtime
+            ) {
+                window.RestoposTableRealtime.start();
+            }
 
         } catch (error) {
             console.error('RESTOPOS - Error al restaurar sesión:', error);
@@ -226,13 +247,54 @@ function setupUserSession(username, role, isNewLogin = false) {
  * - Elementos de la interfaz de RESTOPOS.
  */
 
+
+/**
+ * Cierra la sesión del usuario.
+ * Primero libera el bloqueo de mesa, si existe.
+ * Después cierra Firebase Authentication y limpia la sesión local.
+ */
 async function logout() {
     try {
+
+        // ==========================================================
+        // LIBERAR BLOQUEO DE MESA ANTES DE CERRAR SESIÓN
+        // ==========================================================
+
+        if (
+            window.RestoposTableLock &&
+            window.RestoposTableLock.hasActiveLock()
+        ) {
+
+            const released = await window.RestoposTableLock.release();
+
+            if (!released) {
+                showCustomAlert(
+                    'No se pudo liberar la mesa en Firebase. Verifique su conexión e inténtelo nuevamente antes de cerrar sesión.'
+                );
+
+                return;
+            }
+
+            currentTableId = null;
+        }
+
+        // ==========================================================
+        // CERRAR SESIÓN EN FIREBASE AUTHENTICATION
+        // ==========================================================
+
         await auth.signOut();
+
+        // ==========================================================
+        // LIMPIAR SESIÓN LOCAL
+        // ==========================================================
 
         localStorage.removeItem('restopos_logged');
         localStorage.removeItem('restopos_current_user');
         localStorage.removeItem('restopos_current_role');
+
+        // ==========================================================
+        // OCULTAR SECCIONES DE LA APLICACIÓN
+        // ==========================================================
 
         const sections = [
             'dashboard-view',
@@ -248,15 +310,30 @@ async function logout() {
 
         sections.forEach(id => {
             const el = document.getElementById(id);
-            if (el) el.classList.add('hidden');
+
+            if (el) {
+                el.classList.add('hidden');
+            }
         });
 
+        // ==========================================================
+        // MOSTRAR PANTALLA DE INICIO DE SESIÓN
+        // ==========================================================
+
         document.getElementById('login-view').classList.remove('hidden');
+
         document.getElementById('userInput').value = '';
         document.getElementById('passInput').value = '';
 
     } catch (error) {
-        console.error('RESTOPOS - Error al cerrar sesión:', error);
-        showCustomAlert('No fue posible cerrar la sesión. Intenta nuevamente.');
+
+        console.error(
+            'RESTOPOS - Error al cerrar sesión:',
+            error
+        );
+
+        showCustomAlert(
+            'No fue posible cerrar la sesión. Intenta nuevamente.'
+        );
     }
 }
