@@ -1,6 +1,5 @@
-
 {
-  "appId": "com.ricosazon.restopos",
-  "appName": "RestoPOS",
+  "appId": "com.restaurante.app",
+  "appName": "Restaurante",
   "webDir": "www"
 }
